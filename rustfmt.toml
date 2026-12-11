@@ -1,0 +1,5 @@
+max_width = 80
+newline_style = "Unix"
+reorder_imports = true
+
+# use は標準ライブラリ、外部クレート、ローカルクレートの順に空行で区切る。

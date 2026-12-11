@@ -1,0 +1,10 @@
+[package]
+name = "imdex-scan"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+imdex_core = { workspace = true, features = ["cli", "config", "db", "logging"] }
+log.workspace = true

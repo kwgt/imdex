@@ -1,0 +1,26 @@
+[package]
+name = "core"
+version.workspace = true
+edition.workspace = true
+
+[features]
+cli = ["dep:clap"]
+config = ["dep:anyhow", "dep:directories", "dep:toml"]
+db = ["dep:anyhow", "dep:rusqlite"]
+db-init = ["sqlite-vec", "dep:tempfile"]
+logging = ["dep:anyhow", "dep:flexi_logger", "dep:log"]
+sqlite-vec = ["db", "dep:sqlite-vec"]
+
+[dependencies]
+anyhow = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
+directories = { workspace = true, optional = true }
+flexi_logger = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
+rusqlite = { workspace = true, optional = true }
+sqlite-vec = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+toml = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true

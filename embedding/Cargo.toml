@@ -1,0 +1,10 @@
+[package]
+name = "embedding"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+directories.workspace = true
+fastembed.workspace = true
+imdex_core.workspace = true

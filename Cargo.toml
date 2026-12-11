@@ -1,0 +1,59 @@
+[workspace]
+members = [
+    "core",
+    "embedding",
+    "revgeo",
+    "commands/imdex-init",
+    "commands/imdex-scan",
+    "commands/imdex-watch",
+    "commands/imdex-update",
+    "commands/imdex-enrich",
+    "commands/imdex-search",
+]
+
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-openai = { version = "0.43", default-features = false, features = [
+    "byot",
+    "chat-completion",
+    "native-tls",
+] }
+base64 = "0.22"
+clap = { version = "4.6", features = ["derive"] }
+directories = "6"
+embedding = { path = "embedding" }
+fastembed = { version = "=7.8.0", default-features = false, features = [
+    "image-models",
+    "onnx",
+    "onig",
+    "ort-download-binaries-native-tls",
+] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
+imdex_core = { package = "core", path = "core" }
+kamadak-exif = "0.6"
+flexi_logger = { version = "0.32", default-features = false }
+log = "0.4"
+notify = "=9.0.0"
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = [
+    "json",
+    "native-tls",
+    "query",
+] }
+revgeo = { path = "revgeo" }
+rusqlite = { version = "0.43", features = ["bundled"] }
+same-file = "1"
+secrecy = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+signal-hook = "0.3"
+sqlite-vec = "=0.1.9"
+tempfile = "3.27"
+tokio = { version = "1", features = ["rt"] }
+toml = "0.9"
