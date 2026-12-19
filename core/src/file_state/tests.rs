@@ -30,7 +30,7 @@ const INITIAL: Observation = Observation {
 /// スキーマとカタログを用意した接続。
 ///
 fn setup(path: &Path) -> Result<Connection> {
-    let ddl = include_str!("../../sql/schema_v1.sql");
+    let ddl = include_str!("../../sql/schema_v2.sql");
     let (file_tables, _) = ddl
         .split_once("CREATE TABLE image_metadata")
         .context("共有 DDL にメタ情報テーブルがありません")?;
@@ -38,7 +38,7 @@ fn setup(path: &Path) -> Result<Connection> {
     db.execute_batch(file_tables)?;
     db.execute(
         "INSERT INTO catalog (id, schema_version, path_format) \
-         VALUES (1, 1, 'portable-utf8-v1')",
+         VALUES (1, 2, 'portable-utf8-v1')",
         [],
     )?;
     Ok(db)

@@ -12,38 +12,24 @@ use std::path::{Path, PathBuf};
 use clap::Args;
 
 ///
-/// 各コマンドが共通で受け付けるオプション。
+/// 既存カタログを開く操作に共通する引数。
 ///
 #[derive(Args)]
 pub struct CommonArgs {
     ///
-    /// 使用する設定ファイル。
+    /// 管理ルートのディレクトリ、または共通設定ファイル。
     ///
-    #[arg(short = 'c', long, value_name = "FILE")]
-    config: Option<PathBuf>,
-    ///
-    /// 画像を管理するディレクトリ。直下の .imdex/imdex.sqlite3 を使用する。
-    ///
-    #[arg(long, value_name = "DIR")]
-    root: Option<PathBuf>,
+    #[arg(value_name = "TARGET-DIR-OR-CONFIG")]
+    target: Option<PathBuf>,
 }
 
 impl CommonArgs {
     ///
-    /// 明示された設定ファイルを参照する。
+    /// カタログを指定する位置引数を参照する。
     /// # 戻り値
-    /// 設定ファイルのパス。省略時は None。
+    /// 明示されたパス。省略時は None。
     ///
-    pub fn config(&self) -> Option<&Path> {
-        self.config.as_deref()
-    }
-
-    ///
-    /// 明示された管理ルートを参照する。
-    /// # 戻り値
-    /// 管理ルートのパス。省略時は None。
-    ///
-    pub fn root(&self) -> Option<&Path> {
-        self.root.as_deref()
+    pub fn target(&self) -> Option<&Path> {
+        self.target.as_deref()
     }
 }

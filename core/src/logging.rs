@@ -7,69 +7,96 @@
 //! コマンド共通の処理ログとローテーションを扱う。
 //!
 
-use std::fs::{self, File, OpenOptions};
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
-use flexi_logger::{
-    Cleanup, Criterion, FileSpec, Logger, LoggerHandle, Naming,
-};
+use anyhow::{Context, Result};
+use flexi_logger::{Logger, LoggerHandle};
 
-const ROTATE_SIZE: u64 = 2_000_000;
-const HISTORY: usize = 9;
-const CURRENT: &str = "rCURRENT";
+use crate::path_output;
 
+const DIAGNOSTIC_TARGET: &str = concat!(module_path!(), "::diagnostic");
+
+mod file;
 #[cfg(test)]
 mod tests;
 
+use self::file::SharedLog;
+
 ///
-/// コマンドの実行中だけログ出力先とロックを保持する。
+/// コマンドの実行中だけログ出力先を保持する。
 ///
 #[derive(Default)]
 pub struct RunLogger {
+    ///
+    /// 手動操作で明示されたログレベル。
+    ///
+    level: Option<String>,
+    ///
+    /// 通常ログを標準出力にも記録するか。
+    ///
+    tee: bool,
     ///
     /// 起動したロガー。終了時の明示フラッシュに使う。
     ///
     handle: Option<LoggerHandle>,
     ///
-    /// ファイル出力時に保持するコマンド単位のロック。
+    /// 診断を共通ログにも書き込めるようファイル出力を開始済みか。
     ///
-    file_lock: Option<File>,
+    file_logging: bool,
 }
 
 impl RunLogger {
     ///
-    /// 管理ルートのコマンドログを開始する。
+    /// 手動操作のログ設定を保持する。
+    /// # 引数
+    /// * `level` - 検査済みのログレベル。省略時は環境変数を使う。
+    /// * `tee` - ファイルの通常ログを標準出力にも出すか。
+    /// # 戻り値
+    /// 出力開始前のロガー。
+    ///
+    pub fn new(level: Option<String>, tee: bool) -> Self {
+        Self { level, tee, handle: None, file_logging: false }
+    }
+
+    ///
+    /// 管理ルートの共通ログを開始する。
     /// # 概要
     /// ログのファイルを確保できない実行は標準エラーへ記録する。
     /// # 引数
     /// * `root` - 解決済みの管理ルート。
-    /// * `command` - コマンド名。ログとロックの名前に使う。
+    /// * `command` - 各ログ行に記録するコマンド名。
     /// # 戻り値
     /// なし。
     ///
     pub fn start(&mut self, root: &Path, command: &str) {
-        /*
-         * コマンド単位のロックを取得し、ログファイルを開く。
-         */
-        let dir = directory(root);
-        match start_file(&dir, command) {
-            Ok((handle, lock)) => {
-                self.handle = Some(handle);
-                self.file_lock = Some(lock);
-            }
-            Err(err) => {
-                /*
-                 * 処理を続け、今回のログは標準エラーへ記録する。
-                 */
-                eprintln!("WARN ログを標準エラーに記録します: {err:#}");
-                match logger().log_to_stderr().start() {
-                    Ok(handle) => self.handle = Some(handle),
-                    Err(err) => eprintln!("WARN ロガーを開始できません: {err}"),
-                }
+        if let Err(err) = self.start_required(root, command) {
+            let message = format!("{err:#}");
+            eprintln!("WARN ログを標準エラーに記録します: {}",
+                path_output::diagnostic(&message));
+            match logger(self.level.as_deref()).log_to_stderr().start() {
+                Ok(handle) => self.handle = Some(handle),
+                Err(err) => eprintln!("WARN ロガーを開始できません: {err}"),
             }
         }
+    }
+
+    ///
+    /// ファイルへのログ出力を開始し、確保できない場合は呼び出し元へ返す。
+    /// # 引数
+    /// * `root` - 解決済みの管理ルート。
+    /// * `command` - 各ログ行に記録するコマンド名。
+    /// # 戻り値
+    /// ロガーの起動結果。
+    ///
+    pub fn start_required(&mut self, root: &Path, command: &str) -> Result<()> {
+        let dir = directory(root);
+        let writer = SharedLog::new(&dir, command, self.tee)?;
+        self.handle = Some(logger(self.level.as_deref())
+            .log_to_writer(Box::new(writer)).start().with_context(|| {
+                format!("ファイルロガーを開始できません: {}", dir.display())
+            })?);
+        self.file_logging = true;
+        Ok(())
     }
 
     ///
@@ -80,10 +107,11 @@ impl RunLogger {
     /// なし。
     ///
     pub fn error(&self, error: &anyhow::Error) {
-        if self.file_lock.is_some() {
-            log::error!("{error:#}");
+        if self.file_logging {
+            log::error!(target: DIAGNOSTIC_TARGET, "{error:#}");
         }
-        eprintln!("ERROR {error:#}");
+        let message = format!("{error:#}");
+        eprintln!("ERROR {}", path_output::diagnostic(&message));
     }
 
     ///
@@ -94,10 +122,10 @@ impl RunLogger {
     /// なし。
     ///
     pub fn warn(&self, message: &str) {
-        if self.file_lock.is_some() {
-            log::warn!("{message}");
+        if self.file_logging {
+            log::warn!(target: DIAGNOSTIC_TARGET, "{message}");
         }
-        eprintln!("WARN {message}");
+        eprintln!("WARN {}", path_output::diagnostic(message));
     }
 }
 
@@ -121,7 +149,7 @@ pub fn directory(root: &Path) -> PathBuf {
 }
 
 ///
-/// ログディレクトリ内でコマンドが使用する名前を判定する。
+/// ログディレクトリ内の共通ログと旧コマンドログの名前を判定する。
 /// # 引数
 /// * `path` - 照合するファイルのパス。
 /// # 戻り値
@@ -132,6 +160,9 @@ pub fn is_managed_name(path: &Path) -> bool {
         return false;
     };
     let name = name.to_ascii_lowercase();
+    if file::is_shared_name(&name) {
+        return true;
+    }
     if !name.starts_with("imdex-") {
         return false;
     }
@@ -148,12 +179,18 @@ pub fn is_managed_name(path: &Path) -> bool {
 }
 
 ///
-/// 環境変数から記録するレベルを選ぶ。
+/// 明示指定、環境変数、既定値の順でログレベルを選ぶ。
+/// # 引数
+/// * `level` - CLI で検査済みの明示レベル。
 /// # 戻り値
 /// 出力先を設定する前のロガー。
 ///
-fn logger() -> Logger {
-    Logger::try_with_env_or_str("info")
+fn logger(level: Option<&str>) -> Logger {
+    let logger = match level {
+        Some(level) => Logger::try_with_str(level),
+        None => Logger::try_with_env_or_str("info"),
+    };
+    logger
         .unwrap_or_else(|err| {
             eprintln!(
                 "WARN RUST_LOG を解釈できないため INFO を使用します: {err}"
@@ -161,119 +198,4 @@ fn logger() -> Logger {
             Logger::try_with_str("info").expect("INFO は有効なログレベル")
         })
         .format(flexi_logger::detailed_format)
-}
-
-///
-/// 排他的にファイルロガーを開始する。
-/// # 概要
-/// 作業領域内にだけログディレクトリを作り、既存ログへの追記を開始する。
-/// # 引数
-/// * `dir` - ログディレクトリ。
-/// * `command` - コマンド名。
-/// # 戻り値
-/// ロガーと終了まで保持するロック。
-///
-fn start_file(dir: &Path, command: &str) -> Result<(LoggerHandle, File)> {
-    /*
-     * 既存の作業領域の中にログディレクトリを用意する。
-     */
-    match fs::create_dir(dir) {
-        Ok(()) => {}
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-            ensure!(
-                dir.is_dir(),
-                "ログの保存先がディレクトリではありません: {}",
-                dir.display()
-            );
-        }
-        Err(err) => {
-            return Err(err).with_context(|| {
-                format!("ログディレクトリを作成できません: {}", dir.display())
-            });
-        }
-    }
-
-    /*
-     * 同じコマンドの別実行と、ファイルの書き込み・ローテーションを分離する。
-     */
-    let lock_path = dir.join(format!("{command}.lock"));
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-        .with_context(|| {
-            format!("ログのロックを開けません: {}", lock_path.display())
-        })?;
-    lock.try_lock().with_context(|| {
-        format!("ログのロックを取得できません: {}", lock_path.display())
-    })?;
-    let spec = file_spec(dir, command);
-    check_current_file(&spec.as_pathbuf(Some(CURRENT)))?;
-    let handle = file_output(logger(), spec).start().with_context(|| {
-        format!("ログファイルを開けません: {}", dir.display())
-    })?;
-    Ok((handle, lock))
-}
-
-///
-/// 現行ログに追記できることを起動時に確認する。
-/// # 引数
-/// * `path` - ローテーション前のログファイル。
-/// # 戻り値
-/// ロガーが使うファイルを開ける場合に Ok。
-///
-fn check_current_file(path: &Path) -> Result<()> {
-    let check = || -> Result<()> {
-        let mut options = OpenOptions::new();
-        options.append(true);
-        match fs::symlink_metadata(path) {
-            Ok(info) => {
-                ensure!(info.is_file(), "ログに通常ファイルを使用できません")
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                options.create_new(true);
-            }
-            Err(err) => return Err(err.into()),
-        }
-        options.open(path)?;
-        Ok(())
-    };
-    check().with_context(|| format!("現行ログを開けません: {}", path.display()))
-}
-
-///
-/// ローテーションに使うファイルの名前を指定する。
-/// # 引数
-/// * `dir` - ログディレクトリ。
-/// * `command` - ログファイルのベース名。
-/// # 戻り値
-/// 事前確認とロガーで共有する指定。
-///
-fn file_spec(dir: &Path, command: &str) -> FileSpec {
-    FileSpec::default()
-        .directory(dir)
-        .basename(command)
-        .suppress_timestamp()
-}
-
-///
-/// ローテーション付きのファイル出力を設定する。
-/// # 引数
-/// * `logger` - レベルを設定済みのロガー。
-/// * `spec` - ログの出力ファイルの指定。
-/// # 戻り値
-/// ファイル出力を設定したロガー。
-///
-fn file_output(logger: Logger, spec: FileSpec) -> Logger {
-    logger
-        .log_to_file(spec)
-        .append()
-        .rotate(
-            Criterion::Size(ROTATE_SIZE),
-            Naming::Numbers,
-            Cleanup::KeepLogFiles(HISTORY),
-        )
-        .cleanup_in_background_thread(false)
 }

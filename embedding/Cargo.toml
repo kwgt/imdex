@@ -8,3 +8,7 @@ anyhow.workspace = true
 directories.workspace = true
 fastembed.workspace = true
 imdex_core.workspace = true
+log.workspace = true
+reqwest = { workspace = true, features = ["blocking"] }
+tempfile.workspace = true
+toml.workspace = true

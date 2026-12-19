@@ -18,6 +18,7 @@ pub mod embedding_profile;
 pub mod file_state;
 #[cfg(feature = "logging")]
 pub mod logging;
+pub mod path_output;
 #[cfg(feature = "db")]
 pub mod photo;
 #[cfg(feature = "db")]

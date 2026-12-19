@@ -13,3 +13,15 @@ rusqlite.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 signal-hook.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-service.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_EventLog",
+    "Win32_System_WindowsProgramming",
+] }
+
+[dev-dependencies]
+imdex_core = { workspace = true, features = ["db-init"] }
+serde_json.workspace = true
+tempfile.workspace = true

@@ -21,7 +21,7 @@ use crate::db::{
 };
 use crate::embedding_profile::{IMAGE, SUMMARY};
 
-const DDL: &str = include_str!("../../sql/schema_v1.sql");
+const DDL: &str = include_str!("../../sql/schema_v2.sql");
 
 ///
 /// 固定位置に DB を用意した結果。
@@ -121,7 +121,7 @@ fn initialize_database(path: &Path) -> Result<()> {
     let transaction = db.transaction()?;
     transaction
         .execute_batch(DDL)
-        .context("初版 DB スキーマの作成に失敗しました")?;
+        .context("DB スキーマの作成に失敗しました")?;
     transaction.execute(
         "INSERT INTO catalog (id, schema_version, path_format) \
          VALUES (1, ?1, ?2)",
@@ -135,7 +135,7 @@ fn initialize_database(path: &Path) -> Result<()> {
             params![
                 kind,
                 profile.model_id,
-                profile.revision,
+                profile.revision.as_ref(),
                 profile.dimension as i64,
                 profile.metric,
             ],
@@ -190,6 +190,7 @@ fn validate_existing(root: &Path) -> Result<()> {
              longitude,place_name,place_status,summary,summary_language,objects_json",
         ),
         ("image_tags", "file_id,kind,tag"),
+        ("update_skip", "file_id,generation,reason"),
     ] {
         transaction
             .prepare(&format!("SELECT {columns} FROM {table} LIMIT 0"))

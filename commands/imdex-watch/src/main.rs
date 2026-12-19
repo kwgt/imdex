@@ -17,6 +17,8 @@ use imdex_core::{config, logging::RunLogger};
 
 mod events;
 mod watch;
+#[cfg(windows)]
+mod windows_service;
 
 ///
 /// 管理ディレクトリの変更を監視する。
@@ -29,6 +31,10 @@ struct Args {
     ///
     #[command(flatten)]
     common: CommonArgs,
+    /// Windows サービス制御マネージャーから監視を起動する。
+    #[cfg(windows)]
+    #[arg(long)]
+    win_service: bool,
 }
 
 ///
@@ -38,6 +44,12 @@ struct Args {
 /// コマンドの終了コード。
 ///
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    if std::env::args_os().skip(1).take_while(|arg| arg != "--")
+        .any(|arg| arg == "--win-service")
+    {
+        return windows_service::dispatch();
+    }
     let mut logger = RunLogger::default();
     match run(Args::parse(), &mut logger) {
         Ok(()) => ExitCode::SUCCESS,
@@ -59,6 +71,7 @@ fn main() -> ExitCode {
 /// 正常停止した場合は Ok、監視を継続できなければエラー。
 ///
 fn run(args: Args, logger: &mut RunLogger) -> Result<()> {
-    let config = config::load(args.common.config(), args.common.root())?;
-    watch::run(&config.root, logger)
+    let config = config::load(args.common.target())?;
+    let stop = watch::stop_signal()?;
+    watch::run(&config.root, logger, &stop, None)
 }

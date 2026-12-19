@@ -1,3 +1,9 @@
 
 /.cargo/
 /target/
+
+/**/tmp
+/dist/
+/.release-skill-backups/
+/.agents
+/.release.toml

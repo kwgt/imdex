@@ -27,7 +27,7 @@ pub use init::{Initialization, initialize};
 #[cfg(feature = "sqlite-vec")]
 pub use vector::register_vec;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const PORTABLE_PATH_FORMAT: &str = "portable-utf8-v1";
 
 ///
@@ -86,7 +86,7 @@ fn open_existing(
     if let Err(err) = fs::metadata(&path) {
         if err.kind() == ErrorKind::NotFound {
             bail!(
-                "DB がありません: {}。imdex-init を実行してください",
+                "DB がありません: {}。imdex init <TARGET-DIR> を実行してください",
                 path.display()
             );
         }
@@ -207,7 +207,7 @@ impl PathFormat {
 /// SQLite ファイルの固定パス。
 ///
 pub fn database_path(root: &Path) -> PathBuf {
-    root.join(".imdex").join("imdex.sqlite3")
+    root.join(".imdex").join("database.sqlite3")
 }
 
 ///

@@ -88,6 +88,7 @@ fn merges_configuration_by_item() -> Result<()> {
         "config/photos/.imdex/config.toml",
         "[llm]\noutput_language = 'en'\nbase_url = 'local'\n",
     )?;
+    fs::create_dir(test.path.join("other"))?;
 
     let config = resolve(
         &test.path,
@@ -119,6 +120,28 @@ fn merges_configuration_by_item() -> Result<()> {
 }
 
 ///
+/// 更新間隔を稼働と休止の組として上書きすることを確認する。
+/// # 注記
+/// ローカル側で片方だけ指定しても共通設定から補われないことを確認する。
+/// # 戻り値
+/// 設定ファイルの準備と解決の結果。
+///
+#[test]
+fn replaces_update_interval_as_one_value() -> Result<()> {
+    let test = Workspace::new()?;
+    let common = test.write("common.toml", concat!(
+        "[catalog]\nroot = 'photos'\n[update]\n",
+        "interval = { work = 300, rest = 30 }\n",
+    ))?;
+    test.write("photos/.imdex/config.toml", "[update]\ninterval = { work = 60 }\n")?;
+    let config = resolve(&test.path, Some(&common), None, None, None)?;
+    let interval = config.values["update"]["interval"].as_table().unwrap();
+    assert_eq!(interval["work"].as_integer(), Some(60));
+    assert!(!interval.contains_key("rest"));
+    Ok(())
+}
+
+///
 /// 設定ファイルが任意の場合と入力エラーを区別できることを検証する。
 /// # 注記
 /// 共通設定とローカル設定の欠損、禁止項目、構文エラーを試す。
@@ -130,6 +153,7 @@ fn reports_invalid_or_mandatory_settings() -> Result<()> {
     let test = Workspace::new()?;
     let missing = test.path.join("missing.toml");
     let root = Some(Path::new("photos"));
+    fs::create_dir(test.path.join("photos"))?;
     assert!(resolve(&test.path, root, None, Some(&missing), None).is_ok());
     assert!(resolve(&test.path, root, Some(&missing), None, None).is_err());
     assert!(resolve(&test.path, None, None, Some(&missing), None).is_err());
@@ -145,5 +169,55 @@ fn reports_invalid_or_mandatory_settings() -> Result<()> {
     let diagnostic = result.expect("不正な TOML はエラー").to_string();
     assert!(diagnostic.contains(&local.to_string_lossy().into_owned()));
     assert!(diagnostic.contains("TOML"));
+    Ok(())
+}
+
+///
+/// 位置引数の種別によって共通設定を選択することを検証する。
+/// # 注記
+/// 拡張子のない設定、環境変数による選択、空値と欠損を試す。
+/// # 戻り値
+/// テスト用ファイルの作成または設定解決のエラー。
+///
+#[test]
+fn selects_catalog_by_path_type() -> Result<()> {
+    let test = Workspace::new()?;
+    let user_file = Path::new("settings/catalog");
+    let env_file = Path::new("settings/environment");
+    fs::create_dir_all(test.path.join("settings/photos"))?;
+    fs::create_dir(test.path.join("photos"))?;
+    test.write("settings/catalog", "[catalog]\nroot = 'photos'\n")?;
+    test.write(
+        "settings/environment",
+        "[catalog]\nroot = 5\n[llm]\nmodel = 'environment'\n",
+    )?;
+
+    /*
+     * 通常ファイルは環境変数より優先し、指定名の親でルートを解決する。
+     */
+    let config = resolve(
+        &test.path, Some(user_file), Some(Path::new("")), None, None,
+    )?;
+    assert_eq!(config.root, test.path.join("settings/photos"));
+
+    /*
+     * ディレクトリ指定と共通設定を組み合わせる。
+     */
+    let config = resolve(
+        &test.path, Some(Path::new("photos")), Some(env_file), None, None,
+    )?;
+    assert_eq!(config.root, test.path.join("photos"));
+    assert_eq!(config.values["llm"]["model"].as_str(), Some("environment"));
+
+    /*
+     * 位置引数や環境変数の不正な指定ではフォールバックしない。
+     */
+    assert!(resolve(
+        &test.path, Some(Path::new("missing")), None, Some(user_file), None,
+    ).is_err());
+    let error = resolve(
+        &test.path, None, Some(Path::new("")), Some(user_file), None,
+    ).err().expect("空の IMDEX_CONFIG はエラー");
+    assert!(error.to_string().contains("IMDEX_CONFIG"));
     Ok(())
 }

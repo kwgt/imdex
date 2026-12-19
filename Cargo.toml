@@ -3,18 +3,14 @@ members = [
     "core",
     "embedding",
     "revgeo",
-    "commands/imdex-init",
-    "commands/imdex-scan",
+    "commands/imdex",
     "commands/imdex-watch",
-    "commands/imdex-update",
-    "commands/imdex-enrich",
-    "commands/imdex-search",
 ]
 
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [workspace.dependencies]
@@ -22,7 +18,7 @@ anyhow = "1.0"
 async-openai = { version = "0.43", default-features = false, features = [
     "byot",
     "chat-completion",
-    "native-tls",
+    "rustls",
 ] }
 base64 = "0.22"
 clap = { version = "4.6", features = ["derive"] }
@@ -43,7 +39,8 @@ notify = "=9.0.0"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = [
     "json",
-    "native-tls",
+    "rustls",
+    "http2",
     "query",
 ] }
 revgeo = { path = "revgeo" }
@@ -57,3 +54,5 @@ sqlite-vec = "=0.1.9"
 tempfile = "3.27"
 tokio = { version = "1", features = ["rt"] }
 toml = "0.9"
+windows-service = "=0.8.1"
+windows-sys = "0.61.2"

@@ -22,6 +22,21 @@ const CAPACITY: usize = 1024;
 pub(super) type Rename = (PathBuf, PathBuf);
 
 ///
+/// 改名前後を対応付ける情報。
+///
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Key {
+    /// 通知ライブラリが付けた対応番号。
+    Tracker(usize),
+    /// Windows の改名前後で照合した実体識別子。
+    #[cfg(any(windows, test))]
+    Identity(imdex_core::photo::FileIdentity),
+    /// Windows の削除・追加で照合した実体識別子。
+    #[cfg(any(windows, test))]
+    DirectoryMove(imdex_core::photo::FileIdentity),
+}
+
+///
 /// まだ片側または Both を待っている移動。
 ///
 struct Pending {
@@ -47,11 +62,14 @@ pub(super) struct Renames {
     ///
     /// 対応を確定していないトラッカー。
     ///
-    pending: BTreeMap<usize, Pending>,
+    pending: BTreeMap<Key, Pending>,
     ///
     /// Both または両端で確定した組と、その重複を抑える期限。
     ///
-    completed: BTreeMap<usize, (Rename, Instant)>,
+    completed: BTreeMap<Key, (Rename, Instant)>,
+    /// 作成・削除が通知され、移動として扱えないパスと期限。
+    #[cfg(any(windows, test))]
+    changed: BTreeMap<PathBuf, Instant>,
 }
 
 ///
@@ -95,6 +113,106 @@ impl Renames {
         now: Instant,
         actions: &mut Actions,
     ) {
+        self.push_key(mode, tracker.map(Key::Tracker), paths, now, actions);
+    }
+
+    ///
+    /// Windows の片側通知を実体識別情報で対応付ける。
+    /// # 引数
+    /// * `mode` - 移動通知の種別。
+    /// * `identity` - 移動元の確定値または移動先の現在値。
+    /// * `paths` - 片側の相対パス。
+    /// * `now` - 受付時刻。
+    /// * `actions` - 確定した操作。
+    /// # 戻り値
+    /// なし。
+    ///
+    #[cfg(any(windows, test))]
+    pub(super) fn push_identity(
+        &mut self,
+        mode: RenameMode,
+        identity: imdex_core::photo::FileIdentity,
+        paths: Vec<PathBuf>,
+        now: Instant,
+        actions: &mut Actions,
+    ) {
+        if paths.iter().any(|path| self.changed.contains_key(path)) {
+            actions.dirty.extend(paths);
+            return;
+        }
+        self.push_key(mode, Some(Key::Identity(identity)), paths, now, actions);
+    }
+
+    ///
+    /// 別フォルダーへの移動を示し得る削除・追加通知を保持する。
+    /// # 引数
+    /// * `mode` - 削除を From、追加を To として扱う。
+    /// * `identity` - 移動元の確定値または移動先の現在値。
+    /// * `path` - 通知された相対パス。
+    /// * `now` - 受付時刻。
+    /// * `actions` - 通知から確定した操作。
+    /// # 戻り値
+    /// なし。
+    ///
+    #[cfg(any(windows, test))]
+    pub(super) fn push_directory_move(
+        &mut self,
+        mode: RenameMode,
+        identity: imdex_core::photo::FileIdentity,
+        path: PathBuf,
+        now: Instant,
+        actions: &mut Actions,
+    ) {
+        let key = Key::DirectoryMove(identity);
+        if self.pending.get(&key).is_some_and(|old| old.deadline < now) {
+            actions.dirty.insert(path);
+        } else {
+            self.push_key(mode, Some(key), vec![path], now, actions);
+        }
+    }
+
+    ///
+    /// 作成・削除が通知された経路では実体識別子だけで組にしない。
+    /// # 引数
+    /// * `paths` - 作成・削除された相対パス。
+    /// * `now` - 受付時刻。
+    /// * `actions` - 通知を保持できない場合の再照合先。
+    ///
+    #[cfg(any(windows, test))]
+    pub(super) fn note_replacement(
+        &mut self,
+        paths: &[PathBuf],
+        now: Instant,
+        actions: &mut Actions,
+    ) {
+        for path in paths {
+            if self.changed.len() >= CAPACITY {
+                actions.rescan = true;
+                return;
+            }
+            self.changed.insert(path.clone(), now + PAIR_WAIT);
+        }
+    }
+
+    ///
+    /// 対応情報を使って通知を保留または確定する。
+    /// # 引数
+    /// * `mode` - 移動通知の種別。
+    /// * `key` - 通知または実体の対応情報。
+    /// * `paths` - 通知された相対パス。
+    /// * `now` - 受付時刻。
+    /// * `actions` - 確定した操作。
+    /// # 戻り値
+    /// なし。
+    ///
+    fn push_key(
+        &mut self,
+        mode: RenameMode,
+        key: Option<Key>,
+        paths: Vec<PathBuf>,
+        now: Instant,
+        actions: &mut Actions,
+    ) {
         /*
          * パスが足りない通知やトラッカーがない片側通知は再照合へ回す。
          */
@@ -105,10 +223,10 @@ impl Renames {
         if mode == RenameMode::Both
             && let [from, to] = paths.as_slice()
         {
-            self.both(tracker, (from.clone(), to.clone()), now, actions);
+            self.both(key, (from.clone(), to.clone()), now, actions);
             return;
         }
-        let Some(token) = tracker else {
+        let Some(token) = key else {
             actions.dirty.extend(paths);
             return;
         };
@@ -118,11 +236,14 @@ impl Renames {
          */
         if let Some(((from, to), _)) = self.completed.get(&token) {
             let expected = if mode == RenameMode::From { from } else { to };
-            if paths.as_slice() != [expected.clone()] {
+            if paths.as_slice() == [expected.clone()] {
+                return;
+            }
+            if matches!(token, Key::Tracker(_)) {
                 actions.dirty.extend([from.clone(), to.clone()]);
                 actions.dirty.extend(paths);
+                return;
             }
-            return;
         }
         if self.pending.len() + self.completed.len() >= CAPACITY {
             actions.rescan = true;
@@ -157,7 +278,7 @@ impl Renames {
     ///
     fn both(
         &mut self,
-        tracker: Option<usize>,
+        tracker: Option<Key>,
         pair: Rename,
         now: Instant,
         actions: &mut Actions,
@@ -214,7 +335,17 @@ impl Renames {
             .collect();
         for token in expired {
             if let Some(pending) = self.pending.remove(&token) {
-                if pending.from.len() == 1 && pending.to.len() == 1 {
+                #[cfg(any(windows, test))]
+                let replaced = matches!(token, Key::Identity(_)) && pending.from
+                    .iter().chain(&pending.to).any(|path| self.changed.contains_key(path));
+                #[cfg(not(any(windows, test)))]
+                let replaced = false;
+                #[cfg(any(windows, test))]
+                let lone_file_change = matches!(token, Key::DirectoryMove(_))
+                    && (pending.from.is_empty() || pending.to.is_empty());
+                #[cfg(not(any(windows, test)))]
+                let lone_file_change = false;
+                if pending.from.len() == 1 && pending.to.len() == 1 && !replaced {
                     let pair = (
                         pending.from.into_iter().next().unwrap(),
                         pending.to.into_iter().next().unwrap(),
@@ -223,14 +354,16 @@ impl Renames {
                         .insert(token, (pair.clone(), now + PAIR_WAIT));
                     actions.moves.push(pair);
                 } else {
-                    log::warn!(
-                        "移動通知の対応を確認できません。対象を再照合します"
-                    );
+                    if !lone_file_change {
+                        log::warn!("移動通知の対応を確認できません。対象を再照合します");
+                    }
                     actions.dirty.extend(pending.from);
                     actions.dirty.extend(pending.to);
                 }
             }
         }
+        #[cfg(any(windows, test))]
+        self.changed.retain(|_, deadline| *deadline > now);
     }
 
     ///

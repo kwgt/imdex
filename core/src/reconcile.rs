@@ -15,7 +15,7 @@ use std::time::SystemTime;
 use anyhow::{Context, Result, ensure};
 
 use crate::db::PathFormat;
-use crate::photo::{self, Entry, Observation};
+use crate::photo::{self, Entry, FileIdentity, Observation};
 
 #[cfg(test)]
 mod tests;
@@ -32,7 +32,7 @@ pub struct Survey {
     ///
     /// ファイルとディレクトリの相対パスごとの実体識別情報。
     ///
-    pub identities: BTreeMap<PathBuf, (u64, u64)>,
+    pub identities: BTreeMap<PathBuf, FileIdentity>,
     ///
     /// 再確認するディレクトリの情報。
     ///
@@ -49,9 +49,9 @@ struct DirectoryStamp {
     ///
     modified: SystemTime,
     ///
-    /// デバイス番号と inode。
+    /// 観測時点の実体識別情報。
     ///
-    identity: Option<(u64, u64)>,
+    identity: Option<FileIdentity>,
 }
 
 ///
@@ -70,13 +70,38 @@ pub fn observe(
     format: PathFormat,
     scope: &Path,
 ) -> Result<Survey> {
+    observe_until(root, format, scope, &|| false)
+}
+
+///
+/// 停止要求を確認しながら JPEG を観測する。
+/// # 引数
+/// * `root` - 確定した管理ルート。
+/// * `format` - カタログのパス形式。
+/// * `scope` - 観測する相対パス。
+/// * `cancelled` - 観測を中断する条件。
+/// # 戻り値
+/// 完了した範囲の観測値。中断時は未完了の観測を返さない。
+///
+pub fn observe_until(
+    root: &Path,
+    format: PathFormat,
+    scope: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Survey> {
     let mut survey = Survey::default();
+    ensure!(!cancelled(), "観測を中断しました");
     let Some(metadata) = photo::metadata_at(root, scope)? else {
         return Ok(survey);
     };
+    #[cfg(windows)]
+    if !photo::exact_path_exists(root, scope)? {
+        return Ok(survey);
+    }
     let mut pending = Vec::new();
     let mut portable_names = BTreeMap::new();
     survey.entry(
+        root,
         scope.to_owned(),
         &metadata,
         format,
@@ -88,6 +113,7 @@ pub fn observe(
      * 対象ディレクトリを列挙し、候補と再確認に使う情報を集める。
      */
     while let Some(relative) = pending.pop() {
+        ensure!(!cancelled(), "観測を中断しました");
         let path = root.join(&relative);
         let stamp = DirectoryStamp::read(root, &relative)?;
         if let Some(identity) = stamp.identity {
@@ -97,6 +123,7 @@ pub fn observe(
             format!("ディレクトリを走査できません: {}", path.display())
         })?;
         for entry in entries {
+            ensure!(!cancelled(), "観測を中断しました");
             let entry = entry.with_context(|| {
                 format!("ディレクトリを列挙できません: {}", path.display())
             })?;
@@ -106,6 +133,7 @@ pub fn observe(
                 format!("ファイル情報を取得できません: {}", path.display())
             })?;
             survey.entry(
+                root,
                 relative,
                 &info,
                 format,
@@ -136,6 +164,26 @@ impl Survey {
         format: PathFormat,
         previous: impl IntoIterator<Item = &'a [u8]>,
     ) -> Result<()> {
+        self.confirm_until(root, format, previous, &|| false)
+    }
+
+    ///
+    /// 停止要求を確認しながら、記録前の観測値を再確認する。
+    /// # 引数
+    /// * `root` - 管理ルート。
+    /// * `format` - カタログのパス形式。
+    /// * `previous` - 対象範囲の既存相対パス BLOB。
+    /// * `cancelled` - 照合を中断する条件。
+    /// # 戻り値
+    /// 中断せず観測結果が一致した場合に Ok。
+    ///
+    pub fn confirm_until<'a>(
+        &self,
+        root: &Path,
+        format: PathFormat,
+        previous: impl IntoIterator<Item = &'a [u8]>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
         /*
          * ファイルの現存と欠落をリンク非追跡で照合する。
          */
@@ -145,12 +193,13 @@ impl Survey {
             .filter(|path| !self.files.contains_key(*path));
         for (path, expected) in current.chain(missing.map(|path| (path, None)))
         {
+            ensure!(!cancelled(), "照合を中断しました");
             confirm_file(root, format, path, expected)?;
             let relative = format.decode(path)?;
             if let Some(&identity) = self.identities.get(&relative) {
                 ensure!(
                     photo::metadata_at(root, &relative)?
-                        .and_then(|info| photo::identity(&info))
+                        .and_then(|info| photo::identity_at(&root.join(&relative), &info))
                         == Some(identity),
                     "走査中にファイルが置き換わりました: {}",
                     relative.display(),
@@ -162,6 +211,7 @@ impl Survey {
          * 列挙したディレクトリも同じ状態か確認する。
          */
         for (relative, stamp) in &self.directories {
+            ensure!(!cancelled(), "照合を中断しました");
             ensure!(
                 DirectoryStamp::read(root, relative)? == *stamp,
                 "走査中にディレクトリが変わりました。再実行してください: {}",
@@ -174,6 +224,7 @@ impl Survey {
     ///
     /// 一つの候補を記録するか、配下の探索へ回す。
     /// # 引数
+    /// * `root` - 管理ルート。
     /// * `relative` - 管理ルートからの相対パス。
     /// * `info` - リンク非追跡で取得したファイル情報。
     /// * `format` - カタログのパス形式。
@@ -184,12 +235,16 @@ impl Survey {
     ///
     fn entry(
         &mut self,
+        root: &Path,
         relative: PathBuf,
         info: &Metadata,
         format: PathFormat,
         pending: &mut Vec<PathBuf>,
         portable_names: &mut BTreeMap<String, String>,
     ) -> Result<()> {
+        if !photo::traversable(info) {
+            return Ok(());
+        }
         match photo::classify(&relative, info.file_type()) {
             Entry::Directory => pending.push(relative),
             Entry::Jpeg => {
@@ -207,7 +262,7 @@ impl Survey {
                     "走査中に同じ相対パスを検出しました: {}",
                     relative.display()
                 );
-                if let Some(identity) = photo::identity(info) {
+                if let Some(identity) = photo::identity_at(&root.join(&relative), info) {
                     self.identities.insert(relative, identity);
                 }
             }
@@ -283,8 +338,17 @@ fn confirm_file(
     let relative = format
         .decode(path)
         .context("DB の相対パスを確認できません")?;
+    let current = photo::observe_at(root, &relative)?;
+    #[cfg(windows)]
+    let current = if expected.is_none() && current.is_some()
+        && !photo::exact_path_exists(root, &relative)?
+    {
+        None
+    } else {
+        current
+    };
     ensure!(
-        photo::observe_at(root, &relative)? == expected,
+        current == expected,
         "走査中にファイル状態が変わりました。再実行してください: {}",
         relative.display(),
     );
@@ -311,7 +375,7 @@ impl DirectoryStamp {
             })?;
         Ok(Self {
             modified: info.modified()?,
-            identity: photo::identity(&info),
+            identity: photo::identity_at(&root.join(relative), &info),
         })
     }
 }

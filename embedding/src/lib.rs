@@ -4,15 +4,13 @@
  *  Copyright (C) 2026 Hiroshi KUWAGATA <kgt9221@gmail.com>
  */
 //!
-//! 固定リビジョンのモデルから要約と JPEG の特徴量を生成する。
+//! 設定で確定したモデルのリビジョンから特徴量を生成する。
 //!
 
-use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use directories::BaseDirs;
 use fastembed::{
     AutoDevicePolicy, ImageEmbedding, ImageInitOptionsUserDefined,
     InitOptionsUserDefined, Pooling, TextEmbedding, TokenizerFiles,
@@ -21,11 +19,20 @@ use fastembed::{
 
 pub use imdex_core::embedding_profile::{IMAGE, Profile, SUMMARY};
 
+mod cache;
+mod config;
+
+use cache::ModelCache;
+pub use config::configured_profile;
+
 ///
 /// 実行内で使用するモデルを初回の推論時に読み込み、再利用する。
 ///
-#[derive(Default)]
 pub struct Session {
+    /// 要約用モデルのプロファイル。
+    summary_profile: Profile,
+    /// 画像用モデルのプロファイル。
+    image_profile: Profile,
     ///
     /// 要約用の E5 モデル。未使用時は読み込まない。
     ///
@@ -36,7 +43,25 @@ pub struct Session {
     image: Option<ImageEmbedding>,
 }
 
+impl Default for Session {
+    fn default() -> Self {
+        Self::new(SUMMARY, IMAGE)
+    }
+}
+
 impl Session {
+    ///
+    /// 確定したプロファイルを使う遅延読み込みセッションを作る。
+    /// # 引数
+    /// * `summary_profile` - 要約用モデルのプロファイル。
+    /// * `image_profile` - 画像用モデルのプロファイル。
+    /// # 戻り値
+    /// モデルがまだ読み込まれていないセッション。
+    ///
+    pub fn new(summary_profile: Profile, image_profile: Profile) -> Self {
+        Self { summary_profile, image_profile, text: None, image: None }
+    }
+
     ///
     /// multilingual-e5-small でテキストを埋め込む。
     /// # 引数
@@ -47,12 +72,13 @@ impl Session {
     pub fn text_vector(&mut self, text: &str) -> Result<Vec<f32>> {
         let model = match &mut self.text {
             Some(model) => model,
-            slot @ None => slot.insert(load_text_model()?),
+            slot @ None => slot.insert(load_text_model(&self.summary_profile)?),
         };
         let vectors = model.embed([text], None).with_context(|| {
-            format!("テキストの特徴量を生成できません: {}", SUMMARY.model_id)
+            format!("テキストの特徴量を生成できません: {}",
+                self.summary_profile.model_id)
         })?;
-        checked_vector(vectors, &SUMMARY)
+        checked_vector(vectors, &self.summary_profile)
     }
 
     ///
@@ -69,11 +95,27 @@ impl Session {
         );
         let model = match &mut self.image {
             Some(model) => model,
-            slot @ None => slot.insert(load_image_model()?),
+            slot @ None => slot.insert(load_image_model(&self.image_profile)?),
         };
         let vectors = model.embed_bytes(&[jpeg], None)
             .context("JPEG の特徴量を生成できません")?;
-        checked_vector(vectors, &IMAGE)
+        checked_vector(vectors, &self.image_profile)
+    }
+
+    ///
+    /// 指定した JPEG を読み込み、セッションの画像モデルで埋め込む。
+    /// # 引数
+    /// * `path` - 入力 JPEG のパス。
+    /// # 戻り値
+    /// 画像の特徴量、または JPEG・モデル・推論のエラー。
+    ///
+    pub fn image_file_vector(&mut self, path: &Path) -> Result<Vec<f32>> {
+        let bytes = fs::read(path).with_context(|| {
+            format!("照会 JPEG を読み込めません: {}", path.display())
+        })?;
+        self.image_vector(&bytes).with_context(|| {
+            format!("照会 JPEG を埋め込めません: {}", path.display())
+        })
     }
 }
 
@@ -94,30 +136,24 @@ pub fn text_vector(text: &str) -> Result<Vec<f32>> {
 /// 同じ固定リビジョンの ONNX とトークナイザーから E5 を初期化する。
 /// # 概要
 /// 検索と登録で同じ平均プーリングと CPU 構成を使う。
+/// # 引数
+/// * `profile` - 使用するモデルとリビジョン。
 /// # 戻り値
 /// 読み込み済みモデル、またはキャッシュ・初期化のエラー。
 ///
-fn load_text_model() -> Result<TextEmbedding> {
+fn load_text_model(profile: &Profile) -> Result<TextEmbedding> {
     /*
      * 同じスナップショットのモデルとトークナイザーを読み込む。
      */
-    let root = snapshot(&SUMMARY)?;
+    let mut cache = ModelCache::new(profile)?;
     let tokenizer = TokenizerFiles {
-        tokenizer_file: read_model_file(&SUMMARY, &root, "tokenizer.json")?,
-        config_file: read_model_file(&SUMMARY, &root, "config.json")?,
-        special_tokens_map_file: read_model_file(
-            &SUMMARY,
-            &root,
-            "special_tokens_map.json",
-        )?,
-        tokenizer_config_file: read_model_file(
-            &SUMMARY,
-            &root,
-            "tokenizer_config.json",
-        )?,
+        tokenizer_file: cache.read("tokenizer.json")?,
+        config_file: cache.read("config.json")?,
+        special_tokens_map_file: cache.read("special_tokens_map.json")?,
+        tokenizer_config_file: cache.read("tokenizer_config.json")?,
     };
     let model = UserDefinedEmbeddingModel::new(
-        read_model_file(&SUMMARY, &root, "onnx/model.onnx")?,
+        cache.read("onnx/model.onnx")?,
         tokenizer,
     )
     .with_pooling(Pooling::Mean);
@@ -129,7 +165,8 @@ fn load_text_model() -> Result<TextEmbedding> {
      * 検証済みの CPU 構成でモデルを初期化する。
      */
     TextEmbedding::try_new_from_user_defined(model, options).with_context(|| {
-        format!("モデルを初期化できません: {}", SUMMARY.model_id)
+        format!("モデルを初期化できません: {} @ {}",
+            profile.model_id, profile.revision)
     })
 }
 
@@ -143,100 +180,34 @@ fn load_text_model() -> Result<TextEmbedding> {
 /// 画像の特徴量、または JPEG・モデル・推論のエラー。
 ///
 pub fn image_vector(path: &Path) -> Result<Vec<f32>> {
-    let bytes = fs::read(path).with_context(|| {
-        format!("照会 JPEG を読み込めません: {}", path.display())
-    })?;
-    Session::default().image_vector(&bytes).with_context(|| {
-        format!("照会 JPEG を埋め込めません: {}", path.display())
-    })
+    Session::default().image_file_vector(path)
 }
 
 ///
 /// 固定リビジョンの CLIP モデルと前処理を読み込む。
 /// # 概要
 /// 読み込み元と CPU 構成を登録と検索で共用する。
+/// # 引数
+/// * `profile` - 使用するモデルとリビジョン。
 /// # 戻り値
 /// 読み込み済みモデル、またはキャッシュ・初期化のエラー。
 ///
-fn load_image_model() -> Result<ImageEmbedding> {
+fn load_image_model(profile: &Profile) -> Result<ImageEmbedding> {
 
     /*
      * モデルと前処理を同じスナップショットから読み込む。
      */
-    let root = snapshot(&IMAGE)?;
+    let mut cache = ModelCache::new(profile)?;
     let model = UserDefinedImageEmbeddingModel::new(
-        read_model_file(&IMAGE, &root, "model.onnx")?,
-        read_model_file(&IMAGE, &root, "preprocessor_config.json")?,
+        cache.read("model.onnx")?,
+        cache.read("preprocessor_config.json")?,
     );
     let options = ImageInitOptionsUserDefined::new()
         .with_intra_threads(2)
         .with_auto_device(AutoDevicePolicy::PreferCPU);
     ImageEmbedding::try_new_from_user_defined(model, options).with_context(|| {
-        format!("モデルを初期化できません: {}", IMAGE.model_id)
-    })
-}
-
-///
-/// モデルの固定リビジョンに対応するキャッシュを解決する。
-/// # 引数
-/// * `profile` - 読み込むモデル情報。
-/// # 戻り値
-/// 既存スナップショットのディレクトリ、または配置の診断。
-///
-fn snapshot(profile: &Profile) -> Result<PathBuf> {
-    let cache = env::var_os("HF_HUB_CACHE")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            env::var_os("HF_HOME")
-                .filter(|value| !value.is_empty())
-                .map(|value| PathBuf::from(value).join("hub"))
-        })
-        .or_else(|| {
-            BaseDirs::new().map(|dirs| dirs.cache_dir().join("huggingface/hub"))
-        })
-        .with_context(|| {
-            format!(
-                "モデル {} @ {} の配置先を HF_HUB_CACHE で指定してください",
-                profile.model_id, profile.revision,
-            )
-        })?;
-    let path = cache
-        .join(format!("models--{}", profile.model_id.replace('/', "--")))
-        .join("snapshots")
-        .join(profile.revision);
-    ensure!(
-        path.is_dir(),
-        "モデル {} @ {} をキャッシュに事前配置してください: {}",
-        profile.model_id,
-        profile.revision,
-        path.display(),
-    );
-    Ok(path)
-}
-
-///
-/// スナップショットからモデルの構成ファイルを読む。
-/// # 引数
-/// * `profile` - 読み込むモデル情報。
-/// * `root` - スナップショットのディレクトリ。
-/// * `name` - 読み込むファイルの相対パス。
-/// # 戻り値
-/// ファイルの内容、または事前配置するモデル・ファイルの診断。
-///
-fn read_model_file(
-    profile: &Profile,
-    root: &Path,
-    name: &str,
-) -> Result<Vec<u8>> {
-    let path = root.join(name);
-    fs::read(&path).with_context(|| {
-        format!(
-            "モデル {} @ {} のファイルを読み込めません: {}",
-            profile.model_id,
-            profile.revision,
-            path.display(),
-        )
+        format!("モデルを初期化できません: {} @ {}",
+            profile.model_id, profile.revision)
     })
 }
 

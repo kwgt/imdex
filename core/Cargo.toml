@@ -6,7 +6,7 @@ edition.workspace = true
 [features]
 cli = ["dep:clap"]
 config = ["dep:anyhow", "dep:directories", "dep:toml"]
-db = ["dep:anyhow", "dep:rusqlite"]
+db = ["dep:anyhow", "dep:rusqlite", "dep:windows-sys"]
 db-init = ["sqlite-vec", "dep:tempfile"]
 logging = ["dep:anyhow", "dep:flexi_logger", "dep:log"]
 sqlite-vec = ["db", "dep:sqlite-vec"]
@@ -21,6 +21,11 @@ rusqlite = { workspace = true, optional = true }
 sqlite-vec = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 toml = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, optional = true, features = [
+    "Win32_Storage_FileSystem",
+] }
 
 [dev-dependencies]
 tempfile.workspace = true
